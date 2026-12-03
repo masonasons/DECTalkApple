@@ -87,11 +87,14 @@ extension reads what the app writes):
   voices appear in the app's voice picker and as system voices next to the
   built-ins, and can be **tested, exported, and imported** as `.dtv` files.
 - **Voice preview:** in the voice editor, press **⌘Return** (or Test) to hear
-  the voice as currently edited. Turn on **Auto-preview when a voice parameter
-  changes** in Settings to hear it automatically: moving a slider or changing the
-  base voice cuts off any preview that is playing, and a new one starts once you
-  pause for the **Preview delay** (100–1500 ms, default 300 ms; shown only while
-  auto-preview is on). The preview phrase is editable in Settings.
+  the voice as currently edited. In Settings, press **⌘Return** (or **Preview
+  current voice**) to hear the selected voice with the global settings. Turn on
+  **Auto-preview when a voice parameter changes** in Settings to hear changes
+  automatically: moving a voice-editor slider, changing the base voice, or moving
+  a global slider in Settings (rate, volume, SPF, pauses) cuts off any preview
+  that is playing, and a new one starts once you pause for the **Preview delay**
+  (100–1500 ms, default 300 ms; shown only while auto-preview is on). The preview
+  phrase is editable in Settings.
 
 ### `.dtv` voice files
 

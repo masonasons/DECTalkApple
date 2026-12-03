@@ -80,7 +80,7 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
-                    SettingsView(store: player.store)
+                    SettingsView(store: player.store, player: player)
                         .navigationTitle("Settings")
                         #if os(iOS)
                         .navigationBarTitleDisplayMode(.inline)

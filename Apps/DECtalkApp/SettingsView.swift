@@ -6,14 +6,26 @@ import DECtalkKit
 /// screen no longer lists the 28 voice parameters.
 struct SettingsView: View {
     @ObservedObject var store: DECtalkSettingsStore
+    /// Speaks previews of the selected voice with the global settings being edited.
+    let player: DECtalkPlayer
 
     @AppStorage(PreviewPreferences.autoPreviewKey) private var autoPreview = false
     @AppStorage(PreviewPreferences.phraseKey) private var previewPhrase = PreviewPreferences.defaultPhrase
     @AppStorage(PreviewPreferences.delayKey) private var previewDelay = PreviewPreferences.defaultDelay
+    /// The pending (debounced) auto-preview; replaced on every change.
+    @State private var autoPreviewTask: Task<Void, Never>?
 
     var body: some View {
         Form {
             Section {
+                Button {
+                    previewNow()
+                } label: { Label("Preview current voice", systemImage: "play.fill") }
+                // Command-Return: preview the selected voice with the global
+                // settings as currently set, from anywhere in Settings.
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Preview the selected voice with these settings (⌘Return)")
+                .accessibilityHint("Speaks a preview of the selected voice with these settings. Shortcut: Command-Return.")
                 Toggle("Auto-preview when a voice parameter changes", isOn: $autoPreview)
                 if autoPreview {
                     PreviewDelaySlider(value: $previewDelay)
@@ -27,7 +39,7 @@ struct SettingsView: View {
             } header: {
                 Text("Voice preview")
             } footer: {
-                Text("In the voice editor, press Command-Return to hear the voice at any time. With auto-preview on, moving a slider cuts off any preview that is playing, and the phrase is spoken again once you pause for the preview delay.")
+                Text("Press Command-Return here or in the voice editor to hear a preview at any time. With auto-preview on, moving a slider in the voice editor or a global slider below cuts off any preview that is playing, and the phrase is spoken again once you pause for the preview delay.")
             }
 
             Section {
@@ -56,6 +68,36 @@ struct SettingsView: View {
         #if os(macOS)
         .formStyle(.grouped)
         #endif
+        // Single-argument onChange keeps the macOS 13 / iOS 16 deployment target.
+        // Only the global sliders preview; the toggle, phrase and delay don't.
+        .onChange(of: store.settings.rate) { _ in scheduleAutoPreview() }
+        .onChange(of: store.settings.volume) { _ in scheduleAutoPreview() }
+        .onChange(of: store.settings.spf) { _ in scheduleAutoPreview() }
+        .onChange(of: store.settings.sentencePause) { _ in scheduleAutoPreview() }
+        .onChange(of: store.settings.commaPause) { _ in scheduleAutoPreview() }
+        .onDisappear { autoPreviewTask?.cancel() }
+    }
+
+    /// Preview immediately, dropping any auto-preview still waiting to fire.
+    private func previewNow() {
+        autoPreviewTask?.cancel()
+        autoPreviewTask = nil
+        player.previewSelection()
+    }
+
+    /// Interrupt, then debounce — same behavior as the voice editor: the moment a
+    /// global parameter changes, any preview still playing is cut off, and a
+    /// fresh one is spoken once the user pauses for the preview delay.
+    private func scheduleAutoPreview() {
+        autoPreviewTask?.cancel()
+        guard autoPreview else { autoPreviewTask = nil; return }
+        player.stop()
+        let delay = PreviewPreferences.delayRange.clamped(previewDelay)
+        autoPreviewTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled else { return }
+            player.previewSelection()
+        }
     }
 
     private func globalBinding(_ p: DECtalkGlobalParameter) -> Binding<Int> {

@@ -8,7 +8,7 @@ import DECtalkKit
 enum PreviewPreferences {
     /// When on, the voice editor speaks a preview shortly after any parameter changes.
     static let autoPreviewKey = "autoPreviewOnParameterChange"
-    /// The phrase spoken by Test, Command-Return and auto-preview.
+    /// The phrase spoken by Test, Preview current voice, Command-Return and auto-preview.
     static let phraseKey = "previewPhrase"
     static let defaultPhrase = "DECtalk voice preview. The quick brown fox jumps over the lazy dog."
     /// How long (ms) to wait after the last change before auto-previewing, so
@@ -105,6 +105,32 @@ final class DECtalkPlayer: ObservableObject {
         workQueue.async { [weak self] in
             let buffer = synth.renderBuffer(preview: voice, text: sample, applying: settings)
             Task { @MainActor in self?.play(buffer, generation: generation) }
+        }
+    }
+
+    /// Speak the preview phrase in the currently selected voice with the current
+    /// global settings (Settings' Preview button, Command-Return and auto-preview).
+    /// Interrupts anything playing, exactly like `preview(_:)`.
+    func previewSelection() {
+        guard let synth else { return }
+        let settings = store.settings
+        let voice = selection
+        let sample = PreviewPreferences.phrase
+        player.stop()
+        playbackGeneration += 1
+        let generation = playbackGeneration
+        isSpeaking = true
+        status = "Previewing \(displayName(of: voice))…"
+        workQueue.async { [weak self] in
+            let buffer = synth.renderBuffer(sample, applying: settings, selection: voice)
+            Task { @MainActor in self?.play(buffer, generation: generation) }
+        }
+    }
+
+    private func displayName(of voice: DECtalkVoiceSelection) -> String {
+        switch voice {
+        case .builtIn(let speaker): return speaker.displayName
+        case .custom(let name):     return name
         }
     }
 
