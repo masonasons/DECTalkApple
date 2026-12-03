@@ -3,6 +3,33 @@ import Combine
 import AVFoundation
 import DECtalkKit
 
+/// App-only preferences for voice previews (stored in the app's standard
+/// UserDefaults via @AppStorage; the system-voice extension never needs them).
+enum PreviewPreferences {
+    /// When on, the voice editor speaks a preview shortly after any parameter changes.
+    static let autoPreviewKey = "autoPreviewOnParameterChange"
+    /// The phrase spoken by Test, Command-Return and auto-preview.
+    static let phraseKey = "previewPhrase"
+    static let defaultPhrase = "DECtalk voice preview. The quick brown fox jumps over the lazy dog."
+    /// How long (ms) to wait after the last change before auto-previewing, so
+    /// that dragging a slider or holding an arrow key doesn't trigger a burst of
+    /// previews. User-adjustable in Settings while auto-preview is on.
+    static let delayKey = "autoPreviewDelayMilliseconds"
+    static let defaultDelay = 300
+    static let delayRange = 100...1500
+    static let delayStep = 50
+
+    static var phrase: String {
+        let stored = UserDefaults.standard.string(forKey: phraseKey) ?? ""
+        let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultPhrase : trimmed
+    }
+}
+
+extension ClosedRange where Bound == Int {
+    func clamped(_ value: Int) -> Int { Swift.min(Swift.max(value, lowerBound), upperBound) }
+}
+
 /// Drives the DECtalk synthesizer (with the shared settings) and plays its
 /// audio through AVAudioEngine.
 @MainActor
@@ -24,6 +51,9 @@ final class DECtalkPlayer: ObservableObject {
     private let player = AVAudioPlayerNode()
     private let workQueue = DispatchQueue(label: "dectalk.render", qos: .userInitiated)
     private var storeObserver: AnyCancellable?
+    /// Bumped on every new playback/stop so a stale render or the completion
+    /// handler of an interrupted buffer can't clobber the current one's state.
+    private var playbackGeneration = 0
 
     init() {
         synth = DECtalkSynthesizer()
@@ -49,35 +79,45 @@ final class DECtalkPlayer: ObservableObject {
         let settings = store.settings
         let voice = selection
 
+        playbackGeneration += 1
+        let generation = playbackGeneration
         isSpeaking = true
         status = "Synthesizing…"
 
         workQueue.async { [weak self] in
             let buffer = synth.renderBuffer(phrase, applying: settings, selection: voice)
-            Task { @MainActor in self?.play(buffer) }
+            Task { @MainActor in self?.play(buffer, generation: generation) }
         }
     }
 
-    /// Speak a short sample in a specific custom voice (the Voice Manager's Test).
+    /// Speak a short sample in a specific custom voice (the Voice Manager's Test,
+    /// Command-Return in the editor, and auto-preview). Any preview or speech
+    /// already playing is cut off, so repeated previews never stack.
     func preview(_ voice: DECtalkCustomVoice) {
         guard let synth else { return }
         let settings = store.settings
-        let sample = "DECtalk voice preview. The quick brown fox jumps over the lazy dog."
+        let sample = PreviewPreferences.phrase
+        player.stop()
+        playbackGeneration += 1
+        let generation = playbackGeneration
         isSpeaking = true
         status = "Testing \(voice.name)…"
         workQueue.async { [weak self] in
             let buffer = synth.renderBuffer(preview: voice, text: sample, applying: settings)
-            Task { @MainActor in self?.play(buffer) }
+            Task { @MainActor in self?.play(buffer, generation: generation) }
         }
     }
 
     func stop() {
+        playbackGeneration += 1
         player.stop()
         isSpeaking = false
         status = ""
     }
 
-    private func play(_ buffer: AVAudioPCMBuffer?) {
+    private func play(_ buffer: AVAudioPCMBuffer?, generation: Int) {
+        // A newer speak/preview/stop happened while this one was rendering.
+        guard generation == playbackGeneration else { return }
         guard let buffer else {
             status = "Synthesis produced no audio."
             isSpeaking = false
@@ -91,7 +131,11 @@ final class DECtalkPlayer: ObservableObject {
             status = String(format: "Playing %.1fs", Double(buffer.frameLength) / buffer.format.sampleRate)
             player.stop()
             player.scheduleBuffer(buffer) { [weak self] in
-                Task { @MainActor in self?.isSpeaking = false; self?.status = "" }
+                Task { @MainActor in
+                    guard let self, generation == self.playbackGeneration else { return }
+                    self.isSpeaking = false
+                    self.status = ""
+                }
             }
             player.play()
         } catch {

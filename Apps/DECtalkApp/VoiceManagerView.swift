@@ -58,6 +58,7 @@ struct VoiceManagerView: View {
                     voice: ctx.voice,
                     isNew: ctx.originalName == nil,
                     onTest: { player.preview($0) },
+                    onStop: { player.stop() },
                     onSave: { saved in
                         if let original = ctx.originalName {
                             store.renameVoice(from: original, to: saved)
@@ -184,14 +185,23 @@ struct DTVDocument: FileDocument {
 }
 
 /// Design one voice: name, base voice, and a slider per `[:dv]` parameter,
-/// grouped by category, with a Test button. Sliders behave exactly as the old
-/// per-voice sliders did — they just live here now.
+/// grouped by category, with a Test button (Command-Return). Sliders behave
+/// exactly as the old per-voice sliders did — they just live here now. With
+/// "Auto-preview" on in Settings, any change speaks a preview once the user
+/// pauses.
 struct VoiceEditorView: View {
     @State var voice: DECtalkCustomVoice
     let isNew: Bool
     let onTest: (DECtalkCustomVoice) -> Void
+    /// Cuts off whatever preview is playing (used the moment a slider moves).
+    let onStop: () -> Void
     let onSave: (DECtalkCustomVoice) -> Void
     let onCancel: () -> Void
+
+    @AppStorage(PreviewPreferences.autoPreviewKey) private var autoPreview = false
+    @AppStorage(PreviewPreferences.delayKey) private var autoPreviewDelay = PreviewPreferences.defaultDelay
+    /// The pending (debounced) auto-preview; replaced on every change.
+    @State private var autoPreviewTask: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -229,9 +239,40 @@ struct VoiceEditorView: View {
             }
             ToolbarItem(placement: .automatic) {
                 Button {
-                    onTest(voice)
+                    testNow()
                 } label: { Label("Test", systemImage: "play.fill") }
+                // Command-Return: preview the voice as currently edited, from
+                // anywhere in the editor (sliders, name field, base picker).
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Preview this voice (⌘Return)")
+                .accessibilityHint("Speaks a preview of this voice. Shortcut: Command-Return.")
             }
+        }
+        // Single-argument onChange keeps the macOS 13 / iOS 16 deployment target.
+        .onChange(of: voice.params) { _ in scheduleAutoPreview() }
+        .onChange(of: voice.base) { _ in scheduleAutoPreview() }
+        .onDisappear { autoPreviewTask?.cancel() }
+    }
+
+    /// Preview immediately, dropping any auto-preview still waiting to fire.
+    private func testNow() {
+        autoPreviewTask?.cancel()
+        autoPreviewTask = nil
+        onTest(voice)
+    }
+
+    /// Interrupt, then debounce: the moment a parameter changes, any preview
+    /// still playing is cut off (it no longer matches the voice), and a fresh
+    /// one is spoken once the user pauses. Previews never stack.
+    private func scheduleAutoPreview() {
+        autoPreviewTask?.cancel()
+        guard autoPreview else { autoPreviewTask = nil; return }
+        onStop()
+        let delay = PreviewPreferences.delayRange.clamped(autoPreviewDelay)
+        autoPreviewTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled else { return }
+            onTest(voice)
         }
     }
 
