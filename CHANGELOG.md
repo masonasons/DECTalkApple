@@ -31,3 +31,7 @@
 - When one playback interrupted another, the interrupted audio's completion
   could reset the Playing/Stop state of the new one. Stale renders and
   completions are now ignored.
+- Custom voices could be missing from Spoken Content and VoiceOver's voice
+  lists until a voice was next saved in Voice Manager, because the system
+  caches the synthesizer's voice list. The app now asks the system to refresh
+  that list every time it launches.
