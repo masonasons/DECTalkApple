@@ -82,6 +82,18 @@ public struct DECtalkSettings: Codable, Equatable, Sendable {
             return (commandPrefix(for: .paul), .paul)   // deleted underfoot → fall back
         }
     }
+
+    /// The average pitch (`[:dv ap]`, Hz) the selection speaks with: a custom
+    /// voice's own value, else its base built-in's.
+    public func averagePitch(for selection: DECtalkVoiceSelection) -> Int {
+        switch selection {
+        case .builtIn(let speaker):
+            return speaker.builtInParams["ap"] ?? 122
+        case .custom(let name):
+            guard let voice = customVoices[name] else { return DECtalkSynthesizer.Speaker.paul.builtInParams["ap"] ?? 122 }
+            return voice.params["ap"] ?? voice.base.builtInParams["ap"] ?? 122
+        }
+    }
 }
 
 /// Loads and persists ``DECtalkSettings`` as a JSON file inside a shared App
@@ -119,8 +131,31 @@ public final class DECtalkSettingsStore: ObservableObject {
         decode(containerURL?.appendingPathComponent(fileName)) ?? DECtalkSettings()
     }
 
+    /// The shared App Group container, or a private folder when there is none.
+    ///
+    /// Sideloading tools (AltStore, SideStore, Sideloadly) re-sign the app with
+    /// the installer's own team and rename its App Groups, so the group above
+    /// does not exist in those installs and `containerURL` returns nil. Every
+    /// save then went nowhere (issue #3). Try the renamed groups that AltStore
+    /// and SideStore record in Info.plist (`ALTAppGroups`), then the app's own
+    /// Application Support folder, so settings are at least kept by the app.
     public static func defaultContainerURL() -> URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+        let fm = FileManager.default
+        if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+            return url
+        }
+        let renamed = (Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String]) ?? []
+        for group in renamed {
+            if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                return url
+            }
+        }
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = support.appendingPathComponent("DECtalk", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
     private static func decode(_ url: URL?) -> DECtalkSettings? {
