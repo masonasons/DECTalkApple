@@ -152,11 +152,24 @@ public final class DECtalkAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         // a trailing period, so we insert the silence ourselves.
         requestCount += 1
         var segments = Self.segments(from: ssml, honorPauses: settings.honorVoiceOverPauses)
+        #if os(macOS)
         if segments.allSatisfy({ $0.text.isEmpty }) && requestCount == 1 {
             // Only the first empty request is a voice preview — speak a sample.
             // Later empty requests (spacers/breaks) must NOT insert spoken text.
             segments = [(text: "This is DECtalk.", silenceMs: 0)]
         }
+        #else
+        // Not on iOS: there the system makes a new audio unit for each request,
+        // so every empty spacer request was "the first" and VoiceOver said
+        // "This is DECtalk" after each item (issue #1). iOS previews send text.
+        _ = requestCount
+        #endif
+
+        // Pitch changes from the SSML (VoiceOver raises the pitch of capital
+        // letters this way, issue #4) become [:dv ap] commands around the text
+        // they cover, relative to this voice's own average pitch.
+        let basePitch = settings.averagePitch(for: selection)
+        segments = segments.map { (text: Self.applyPitchMarks($0.text, basePitch: basePitch), silenceMs: $0.silenceMs) }
 
         func silence(_ ms: Int) -> [Int16] {
             [Int16](repeating: 0, count: Int(Double(ms) / 1000.0 * synth.sampleRate))
@@ -257,15 +270,122 @@ public final class DECtalkAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         return result.isEmpty ? [(clean(ssml), 0)] : result
     }
 
+    // Pitch marks survive clean() as control characters and are turned into
+    // [:dv ap] commands afterwards, once user text can no longer inject brackets.
+    private static let markOpen: Character = "\u{1}"
+    private static let markClose: Character = "\u{2}"
+
+    /// Replaces `<prosody ...>` / `</prosody>` with pitch marks: an opening
+    /// mark carries the tag's pitch attribute (empty when it has none), a
+    /// closing mark pops it.
+    private static func markProsody(_ s: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"<(/?)prosody\b([^>]*)>"#, options: [.caseInsensitive]) else { return s }
+        let ns = s as NSString
+        var out = ""
+        var last = 0
+        for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let closing = ns.substring(with: m.range(at: 1)) == "/"
+            if closing {
+                out += " \(markClose) "
+            } else {
+                let attrs = ns.substring(with: m.range(at: 2))
+                var pitch = ""
+                if let pr = try? NSRegularExpression(pattern: #"pitch\s*=\s*["']([^"']*)["']"#, options: [.caseInsensitive]),
+                   let pm = pr.firstMatch(in: attrs, range: NSRange(location: 0, length: (attrs as NSString).length)) {
+                    pitch = (attrs as NSString).substring(with: pm.range(at: 1))
+                        .replacingOccurrences(of: " ", with: "")
+                }
+                out += " \(markOpen)\(pitch)\(markOpen) "
+            }
+            last = m.range.location + m.range.length
+        }
+        out += ns.substring(from: last)
+        return out
+    }
+
+    /// SSML pitch value -> multiplier of the voice's average pitch
+    /// ("+20%", "120%", "-10%", "x-high", "+3st", "+20Hz" relative to `base`).
+    static func pitchMultiplier(_ value: String, base: Int) -> Double? {
+        let v = value.lowercased()
+        switch v {
+        case "": return nil
+        case "x-low": return 0.7
+        case "low": return 0.85
+        case "medium", "default": return 1.0
+        case "high": return 1.15
+        case "x-high": return 1.3
+        default: break
+        }
+        func number(_ s: Substring) -> Double? { Double(s) }
+        if v.hasSuffix("%"), let n = number(v.dropLast()) {
+            return (v.hasPrefix("+") || v.hasPrefix("-")) ? 1 + n / 100 : n / 100
+        }
+        if v.hasSuffix("st"), let n = number(v.dropLast(2)) {
+            return pow(2, n / 12)
+        }
+        if v.hasSuffix("hz"), let n = number(v.dropLast(2)) {
+            return (v.hasPrefix("+") || v.hasPrefix("-")) ? (Double(base) + n) / Double(base) : n / Double(base)
+        }
+        if let n = Double(v), n > 0 {
+            return n <= 4 ? n : n / Double(base)   // a bare multiplier, or Hz
+        }
+        return nil
+    }
+
+    /// Turns pitch marks into `[:dv ap N]` commands. Nested prosody multiplies;
+    /// the voice's own pitch is restored when the outermost change closes.
+    static func applyPitchMarks(_ text: String, basePitch: Int) -> String {
+        guard text.contains(markOpen) || text.contains(markClose) else { return text }
+        var out = ""
+        var stack: [Double] = []
+        var current = basePitch
+        var i = text.startIndex
+        func emit(_ mult: Double) {
+            let ap = min(350, max(50, Int((Double(basePitch) * mult).rounded())))
+            if ap != current {
+                out += "[:dv ap \(ap)]"
+                current = ap
+            }
+        }
+        while i < text.endIndex {
+            let c = text[i]
+            if c == markOpen, let end = text[text.index(after: i)...].firstIndex(of: markOpen) {
+                let value = String(text[text.index(after: i)..<end])
+                let outer = stack.last ?? 1.0
+                let mult = outer * (pitchMultiplier(value, base: basePitch) ?? 1.0)
+                stack.append(mult)
+                emit(mult)
+                i = text.index(after: end)
+            } else if c == markClose {
+                if !stack.isEmpty { stack.removeLast() }
+                emit(stack.last ?? 1.0)
+                i = text.index(after: i)
+            } else {
+                out.append(c)
+                i = text.index(after: i)
+            }
+        }
+        return out.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     /// Strips SSML tags, decodes entities, and removes DECtalk command brackets
     /// that would otherwise be parsed as commands and read aloud.
     private static func clean(_ s: String) -> String {
-        var t = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        var t = markProsody(s)
+        t = t.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
         let entities = ["&apos;": "'", "&quot;": "\"", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&#39;": "'"]
         for (k, v) in entities { t = t.replacingOccurrences(of: k, with: v) }
         t = t.replacingOccurrences(of: "[", with: " ").replacingOccurrences(of: "]", with: " ")
         t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Pitch marks alone are not speech: keep an empty request empty.
+        let spoken = t
+            .replacingOccurrences(of: "\u{1}[^\u{1}]*\u{1}", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\u{2}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return spoken.isEmpty ? "" : t
     }
 
     /// Parses a `<break>`'s attributes into milliseconds of silence (capped).
